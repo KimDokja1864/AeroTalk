@@ -1,0 +1,16 @@
+.venv*/
+.teleskype-*/
+__pycache__/
+*.py[cod]
+*.spec
+dist/
+build/
+*.session*
+*.log
+.env*
+login.bin
+Startup.txt
+*.exe
+*.zip
+.vscode/
+.idea/
