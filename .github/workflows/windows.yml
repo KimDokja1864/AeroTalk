@@ -1,26 +1,68 @@
-name: Build TeleSkype Desktop
-on: workflow_dispatch
+name: Build AeroTalk Desktop
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish v0.4.0 after the Windows checks pass
+        required: true
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   desktop:
     runs-on: windows-2022
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.8.10'
           architecture: x64
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt pyinstaller==5.13.2
+        run: |
+          python -m pip install --upgrade "pip<25.1" "setuptools<76" wheel
+          python -m pip install -r requirements.txt pyinstaller==6.11.1
       - name: Run offline tests
         run: python -m unittest discover -s tests -v
       - name: Test native window
         run: python tests/window.py
       - name: Package
-        run: python -m PyInstaller --clean --noconfirm --onedir --windowed --name TeleSkype --add-data "sleep.png;." --add-data "theme.json;." --add-data "dusk.png;." --collect-all telethon --collect-all qrcode client.py
+        run: python -m PyInstaller --clean --noconfirm --onedir --windowed --name AeroTalk --icon app.png --add-data "sleep.png;." --add-data "theme.json;." --add-data "dusk.png;." --collect-all telethon --collect-all qrcode client.py
+      - name: Check packaged app and create download
+        run: |
+          Copy-Item README.md,README.ru.md,preview.png -Destination dist/AeroTalk
+          Compress-Archive -Path dist/AeroTalk -DestinationPath AeroTalk-Windows-x64.zip
+          Expand-Archive AeroTalk-Windows-x64.zip -DestinationPath check
+          $exe = Resolve-Path check/AeroTalk/AeroTalk.exe
+          $proc = Start-Process -FilePath $exe.Path -WorkingDirectory $env:RUNNER_TEMP -ArgumentList '--smoke-test' -PassThru
+          if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw 'Startup timeout' }
+          if ($proc.ExitCode -ne 0) { throw 'Packaged app failed' }
+          $hash = (Get-FileHash AeroTalk-Windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  AeroTalk-Windows-x64.zip" | Set-Content SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: TeleSkype-Windows-x64
-          path: dist/TeleSkype/
+          name: AeroTalk-Windows-x64
+          path: |
+            AeroTalk-Windows-x64.zip
+            SHA256SUMS.txt
+            RELEASE.md
           if-no-files-found: error
+  release:
+    needs: desktop
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AeroTalk-Windows-x64
+      - name: Publish verified Windows ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create v0.4.0 AeroTalk-Windows-x64.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "AeroTalk Desktop 0.4.0" --notes-file RELEASE.md
