@@ -38,7 +38,15 @@ jobs:
           Expand-Archive AeroTalk-Windows-x64.zip -DestinationPath check
           $exe = Resolve-Path check/AeroTalk/AeroTalk.exe
           $proc = Start-Process -FilePath $exe.Path -WorkingDirectory $env:RUNNER_TEMP -ArgumentList '--smoke-test' -PassThru
-          if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw 'Startup timeout' }
+          $finished = $proc.WaitForExit(60000)
+          $trace = Join-Path $env:RUNNER_TEMP 'aerotalk-smoke.log'
+          if (Test-Path $trace) { Get-Content $trace }
+          if (-not $finished) {
+            Write-Host $proc.MainWindowTitle
+            $proc.Kill()
+            throw 'Startup timeout'
+          }
+          if (!(Select-String -Quiet -Path $trace -SimpleMatch 'AeroTalk smoke test passed')) { throw 'Incomplete test' }
           if ($proc.ExitCode -ne 0) { throw 'Packaged app failed' }
           $hash = (Get-FileHash AeroTalk-Windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  AeroTalk-Windows-x64.zip" | Set-Content SHA256SUMS.txt -Encoding ascii
