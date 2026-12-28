@@ -1,14 +1,14 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0" || exit /b 1
-title TeleSkype 0.3.0 - Windows
+title AeroTalk 0.4.0 - Windows
 set "PYTHONHOME="
 set "PYTHONPATH="
 set "BASE="
-set "VENV=.teleskype-030"
+set "VENV=.aerotalk-040"
 set "RUN=%VENV%\Scripts\python.exe"
 set "LOG=Startup.txt"
-> "%LOG%" echo TeleSkype 0.3.0 - startup checks only
+> "%LOG%" echo AeroTalk 0.4.0 - startup checks only
 ver >>"%LOG%"
 rem 6.1 and 6.2 require the legacy path. Unknown OS also defaults to 3.8.
 set "MODERN="
@@ -44,7 +44,7 @@ if errorlevel 1 goto failed
 :run
 >>"%LOG%" echo Runtime ready
 if /I "%~1"=="setup" exit /b 0
-echo Opening TeleSkype...
+echo Opening AeroTalk...
 "%RUN%" -I client.py
 if errorlevel 1 goto failed
 exit /b 0
@@ -52,7 +52,7 @@ exit /b 0
 :find
 set "VERSION=%~2"
 set "DLL=python%~1.dll"
-if defined TELESKYPE_PYTHON_DIR call :candidate "%TELESKYPE_PYTHON_DIR%"
+if defined AEROTALK_PYTHON_DIR call :candidate "%AEROTALK_PYTHON_DIR%"
 call :candidate "%LocalAppData%\Programs\Python\Python%~1"
 call :candidate "%ProgramFiles%\Python%~1"
 call :candidate "%ProgramW6432%\Python%~1"

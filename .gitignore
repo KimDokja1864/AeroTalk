@@ -1,5 +1,5 @@
 .venv*/
-.teleskype-*/
+.aerotalk-*/
 __pycache__/
 *.py[cod]
 *.spec
@@ -14,3 +14,4 @@ Startup.txt
 *.zip
 .vscode/
 .idea/
+.teleskype-*/

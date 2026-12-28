@@ -1,4 +1,4 @@
-"""TeleSkype 0.3 | Desktop client."""
+"""AeroTalk 0.4.0 | Desktop client."""
 import asyncio
 import base64
 import ctypes
@@ -12,9 +12,21 @@ import re
 import sys
 from contextlib import suppress
 import threading
+import time
+import webbrowser
+from urllib.parse import urlsplit
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
-PROFILE = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'TeleSkype' / 'login.bin'
+
+
+def profile_path(folder):
+    current = folder / 'AeroTalk' / 'login.bin'
+    previous = folder / 'TeleSkype' / 'login.bin'
+    # Existing users keep the same DPAPI-protected session, with no duplicate.
+    return previous if not current.exists() and previous.is_file() else current
+
+
+PROFILE = profile_path(Path(os.environ.get('LOCALAPPDATA', str(Path.home()))))
 LIMIT = 8 * 1024 * 1024
 
 
@@ -122,7 +134,7 @@ def message(m, title='Собеседник', protected=False):
     label, allowed = attachment(m)
     if label and protected:
         label, allowed='Защищённое вложение',False
-    return dict(image=bool(allowed and is_picture(m)),sender=str(getattr(m,'sender_id','') or ''),id=m.id, out=bool(m.out), time=hour, day=day,
+    return dict(reply=getattr(m,"reply_to_msg_id",None),image=bool(allowed and is_picture(m)),sender=str(getattr(m,'sender_id','') or ''),id=m.id, out=bool(m.out), time=hour, day=day,
                 name=display(m.sender) if m.sender else title,
                 text=m.raw_text or ('' if label else '[Служебное сообщение или медиа]'),
                 file=label, download=allowed)
@@ -176,8 +188,8 @@ class Client:
         self.settings = {'appId': app_id, 'hash': app_hash}
         self.keep = resume or bool(req.get('remember'))
         self.tg = TelegramClient(StringSession(info.get('session') if resume else None),
-                                 int(app_id), app_hash, device_model='TeleSkype Desktop',
-                                 app_version="0.3", lang_code='ru', flood_sleep_threshold=0,
+                                 int(app_id), app_hash, device_model='AeroTalk Desktop',
+                                 app_version="0.4.0", lang_code='ru', flood_sleep_threshold=0,
                                  request_retries=1, connection_retries=2)
         async def changed(event):
             self.rev += 1
@@ -237,7 +249,7 @@ class Client:
     def person(self, entity):
         online, detail = status(entity)
         return dict(id=str(entity.id), name=display(entity), status=online, detail=detail,
-                    has_photo=bool(getattr(entity,'photo',None)), username=getattr(entity, 'username', '') or '', time='', unread=0,
+                    bot=bool(getattr(entity,'bot',False)),has_photo=bool(getattr(entity,'photo',None)), username=getattr(entity, 'username', '') or '', time='', unread=0,
                     preview=detail, contact=bool(getattr(entity, 'contact', False)))
 
     async def dialogs(self, force):
@@ -311,6 +323,32 @@ class Client:
             peer=self.senders.get(key)
         if peer is None:
             raise Problem('Чат недоступен. Обновите список.')
+        if action in ('ads','ad_view','ad_click','ad_report'):
+            if not (getattr(peer,'broadcast',False) or getattr(peer,'bot',False)):
+                raise Problem('Здесь нет рекламных сообщений.')
+            from telethon.tl.functions import messages as api
+            if action=='ads':
+                result=await self.tg(api.GetSponsoredMessagesRequest(peer=await self.tg.get_input_entity(peer)))
+                ads=[]
+                for item in getattr(result,'messages',[]):
+                    ad=dict(token=item.random_id,title=item.title,text=item.message,url=item.url,
+                            button=item.button_text,recommended=getattr(item,'recommended',False),
+                            report=getattr(item,'can_report',False),
+                            info='\n'.join(filter(None,[getattr(item,k,None) for k in ('sponsor_info','additional_info')])))
+                    for attr in ('photo','media'):
+                        obj=getattr(item,attr,None)
+                        if obj:
+                            with suppress(Exception):
+                                data=await self.tg.download_media(obj,file=bytes,thumb=0)
+                                if data and len(data)<=LIMIT:ad[attr]=data
+                    ads.append(ad)
+                return ads
+            token=req['token']
+            if action=='ad_report':
+                return await self.tg(api.ReportSponsoredMessageRequest(random_id=token,option=req['option']))
+            if action=='ad_view':
+                return await self.tg(api.ViewSponsoredMessageRequest(random_id=token))
+            return await self.tg(api.ClickSponsoredMessageRequest(random_id=token,media=req.get('media',False)))
         if action == 'history':
             msgs = await self.tg.get_messages(peer, limit=51, offset_id=int(req.get('before') or 0))
             for m in msgs[:50]:
@@ -321,7 +359,8 @@ class Client:
             return dict(messages=[message(m, display(peer),getattr(peer,'noforwards',False)) for m in reversed(msgs[:50]) if m],
                         more=len(msgs)>50)
         if action == 'read':
-            await self.tg.send_read_acknowledge(peer, max_id=int(req['msg']))
+            if await self.tg.send_read_acknowledge(peer, max_id=int(req['msg'])) is False:
+                raise Problem('Telegram не подтвердил прочтение.')
             return {}
         if action == 'photo':
             if req.get('big'):
@@ -337,6 +376,7 @@ class Client:
         if action == 'send':
             if getattr(peer,'broadcast',False):
                 raise Problem('Каналы доступны только для чтения.')
+            reply = dict(reply_to=int(req['reply'])) if req.get('reply') else {}
             upload = req.get('file')
             if upload:
                 raw = base64.b64decode(upload['data'], validate=True)
@@ -344,12 +384,12 @@ class Client:
                     raise Problem('Файл должен быть от 1 байта до 8 МБ.')
                 stream = io.BytesIO(raw)
                 stream.name = filename(upload['name'])
-                result = await self.tg.send_file(peer, stream, force_document=not upload.get('as_photo',False))
+                result = await self.tg.send_file(peer, stream, force_document=not upload.get('as_photo',False), **reply)
             else:
                 text = req.get('text','')
                 if not text.strip() or len(text.encode('utf-16-le'))>8192:
                     raise Problem('Введите сообщение до 4096 символов.')
-                result = await self.tg.send_message(peer, text, parse_mode=None, link_preview=False)
+                result = await self.tg.send_message(peer, text, parse_mode=None, link_preview=False, **reply)
             self.rev += 1
             return dict(message=message(result))
         if action in ('preview','download'):
@@ -385,7 +425,7 @@ DEMO = [
     ('ChatGPT', 'А синяя иконка на панели задач — это ещё Skype?'),
     ('Вы', 'Это Telegram. Я только иконку поменял. А можно сделать так, чтобы и внутри было как в 2013–2014 годах?'),
     ('ChatGPT', 'Давай оставим список слева, поставим время напротив имени и вернём большую зелёную кнопку отправки. Как назовём?'),
-    ('Вы', 'TeleSkype. И давай спрячем в коде «Соню» из Workspace Workers.'),
+    ('Вы', 'AeroTalk. И давай спрячем в коде «Соню» из Workspace Workers.'),
     ('ChatGPT', 'Того сотрудника, который уснул у монитора? Можно собрать его портрет из букв и знаков.'),
     ('Вы', 'Да. У него даже во сне рабочий день не заканчивается.'),
     ('ChatGPT', 'Тогда пусть в поиске его можно будет найти по слову Sleepyhead.'),
@@ -393,7 +433,7 @@ DEMO = [
 
 
 def demo_messages():
-    return [dict(name=name, out=name=='Вы', text=text, day='История проекта · инсценировка',
+    return [dict(id=-1-i,name=name, out=name=='Вы', text=text, day='История проекта · инсценировка',
                  time='21:%02d' % (10+i)) for i,(name,text) in enumerate(DEMO)]
 
 
@@ -542,7 +582,7 @@ class Viewer:
         self.scale=None
         self.job=None
         top=self.win=tk.Toplevel(parent)
-        top.title(self.name+'   —   TeleSkype')
+        top.title(self.name+'   —   AeroTalk')
         top.transient(parent)
         ww=max(380,min(parent.winfo_screenwidth()-80, max(690,self.size[0]+30),1080))
         hh=max(300,min(parent.winfo_screenheight()-110,max(480,self.size[1]+85),820))
@@ -750,10 +790,20 @@ class Stream(Surface):
             self.scroll(round(self.limit*y/max(1,self.winfo_height()-self.track[2]))-self.offset)
 
 
+def ad_link(url):
+    if not url or re.search(r'[\\\s\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]',url):
+        return False
+    try:
+        parts=urlsplit(url)
+        return bool(parts.scheme in ('http','https') and parts.hostname and parts.username is None and parts.port!=0)
+    except ValueError:
+        return False
+
+
 class Desktop:
     def __init__(self,root):
         self.root=root
-        root.title('TeleSkype 0.3   •   Desktop')
+        root.title('AeroTalk 0.4.0   •   Desktop')
         root.geometry('%dx%d'%(min(1140,root.winfo_screenwidth()-60),min(765,root.winfo_screenheight()-100)))
         root.minsize(800,542)
         root.option_add('*Font','{%s} -13'%FAMILY)
@@ -776,7 +826,10 @@ class Desktop:
         self.side=Surface(root)
         self.list=Stream(root,self.draw_list,65)
         self.body=Stream(root,self.draw_history,65)
+        self.banner=Surface(root)
         self.body.after_scroll=self.mark_read
+        root.bind('<Escape>',lambda e:self.reply(None) if self.current in self.replies else None)
+        root.bind('<FocusIn>',lambda e:root.after_idle(self.mark_read))
         self.bottom=Surface(root)
         self.search=tk.Entry(self.side,bd=0,highlightthickness=0,relief='flat',fg=INK,bg=WHITE,font=self.font(13))
         self.search_hint=tk.Label(self.side,text='Поиск по имени или чату',bg=WHITE,fg='#7d94a3',anchor='w',font=self.font(13),bd=0)
@@ -843,10 +896,22 @@ class Desktop:
         self.side.place(x=0,y=138,width=a-1,height=h-138)
         self.list.place(x=0,y=227,width=a-1,height=h-265)
         self.bottom.place(x=a,y=h-123,width=w-a,height=123)
-        self.body.place(x=a,y=138,width=w-a,height=h-261)
+        self.position_history(w,h)
         self.search.place(x=42,y=19,width=a-80,height=22)
         self.entry.place(x=18,y=40,width=w-a-163,height=68)
         self.root.after_idle(self.refresh)
+
+    def position_history(self,w,h):
+        a=self.left
+        self.banner_height=0
+        if self.ads and self.lookup.get(self.current,{}).get('bot'):
+            lines=self.ad_lines(self.ads[0],w-a)
+            self.banner_height=62+20*len(lines)
+            self.banner.place(x=a,y=138,width=w-a,height=self.banner_height)
+            self.banner.start()
+            self.paint_ad(self.banner,self.ads[0],0,w-a,lines,True)
+        else:self.banner.place_forget()
+        self.body.place(x=a,y=138+self.banner_height,width=w-a,height=max(1,h-261-self.banner_height))
 
     def refresh(self):
         if self.closing:return
@@ -868,8 +933,16 @@ class Desktop:
         self.seq=0
         self.rev=-1
         self.drafts={}
+        self.replies={}
+        self.reading=set()
+        self.ad_cache={}
+        self.fetching=set()
+        self.ads=[]
+        self.seen=set()
+        self.banner_height=0
+        self.last_post=0
         self.syncing=self.sending=self.contacts=False
-        self.chats=[dict(id='demo',name='ChatGPT',contact=True,status='demo',detail='Демо · диалог о TeleSkype',
+        self.chats=[dict(id='demo',name='ChatGPT',contact=True,status='demo',detail='Демо · диалог о AeroTalk',
                          preview='Фото · Сумерки.png',time='21:18',unread=0)] if demo else []
         self.me=dict(name='Вы',id='self',status='online',detail='На связи' if demo else 'Подключение…')
         self.current='demo' if demo else None
@@ -966,8 +1039,8 @@ class Desktop:
         gradient(c,0,25,w,25,'#079dd8','#008ac3')
         c.create_line(0,0,w,0,fill='#abebff')
         icon(c,15,8,self.pic('logo'))
-        label(c,58,26,'TeleSkype',self.font(21,True),'#0074a1')
-        label(c,58,25,'TeleSkype',self.font(21,True),WHITE)
+        label(c,58,26,'AeroTalk',self.font(21,True),'#0074a1')
+        label(c,58,25,'AeroTalk',self.font(21,True),WHITE)
         left=183
         for txt,action in [('Переписка',self.chat_menu),('Вид',self.view_menu),('Справка',self.help)]:
             tw=self.font(13).measure(txt)+24
@@ -1079,7 +1152,12 @@ class Desktop:
             size=self.font(13).measure(txt)+29
             c.hit(x,4,size,30,fn)
             x+=size+12
-        if w>x+205:label(c,w-16,20,'Shift + Enter для новой строки',self.font(12),GRAY,'e')
+        if self.current in self.replies:
+            target=self.replies[self.current]
+            text='× Ответ: '+target['name']+' · '+(target['text'] or target.get('file',''))
+            label(c,x,20,clip(text.replace('\n',' '),self.font(12),w-x-10),self.font(12),BLUE)
+            c.hit(x,2,w-x,33,lambda:self.reply(None))
+        elif w>x+205:label(c,w-16,20,'Shift + Enter для новой строки',self.font(12),GRAY,'e')
         rect(c,16,38,w-159,72,WHITE,'#92b8ce')
         c.create_line(17,39,w-144,39,fill='#e8f2f7')
         self.button(c,w-133,71,117,39,'Отправить' if not self.sending else 'Отправка',self.submit,'send',True)
@@ -1109,6 +1187,8 @@ class Desktop:
         if self.sending or key==self.current:return
         if self.current:self.drafts[self.current]=self.entry.get('1.0','end-1c')
         self.current=key
+        self.ads=[]
+        self.position_history(self.root.winfo_width(),self.root.winfo_height())
         self.seq+=1
         self.entry.config(state='normal')
         self.entry.delete('1.0','end')
@@ -1122,6 +1202,7 @@ class Desktop:
         self.controls()
         self.render()
         self.history()
+        self.fetch_ads()
 
     def controls(self):
         enabled=self.current and not self.sending and not self.lookup.get(self.current,{}).get('readonly')
@@ -1133,7 +1214,7 @@ class Desktop:
     def render(self,keep=False):
         c=self.body
         if c.winfo_width()<100:return
-        bottom=c.limit-c.offset<15
+        bottom=min(self.last_post,c.limit)-c.offset<15
         font=self.font(17 if self.big else 14)
         lh=max(20,font.metrics('linespace')+1)
         self.lineheight=lh
@@ -1147,16 +1228,28 @@ class Desktop:
                 self.blocks.append((y,34,None,day))
                 y+=34
             lines=wrap_text(m['text'],font,width) if m['text'] else []
+            if m.get('reply') is not None:
+                source=next((r for r in self.rows if r['id']==m['reply']),None)
+                quote=(source['text'] or source.get('file') or 'Фото') if source else 'Сообщение №'+str(m['reply'])
+                lines.insert(0,clip('↳ '+quote.replace('\n',' '),font,width))
             height=max(62,43+lh*len(lines)+(163 if m.get('image') else 25 if m.get('file') else 0))
             self.blocks.append((y,height,num,lines))
             y+=height
+        self.last_post=max(0,y+4-c.winfo_height())
+        if not self.banner_height:
+            for ad in self.ads:
+                lines=self.ad_lines(ad,c.winfo_width())
+                height=68+20*len(lines)+(94 if ad.get('media_pic') else 0)
+                self.blocks.append((y,height,ad,lines))
+                y+=height
         c.total=y+4
         if self.demo and c.limit and self.local_id==0:
             # Give the first visible demo message a complete top edge at startup.
             limit=c.limit
             next_y=next((sy for sy,_,_,_ in self.blocks if sy>=limit),limit)
             if next_y-limit<56:c.total+=next_y-limit
-        if not keep or bottom:c.offset=c.limit
+        if not keep or bottom:
+            c.offset=c.limit if self.demo else (max(c.offset,self.last_post) if keep and self.ads else self.last_post)
         c.offset=min(c.limit,c.offset)
         self.draw_history()
 
@@ -1171,7 +1264,7 @@ class Desktop:
         if self.more:
             label(c,w//2,18-c.offset,'Показать более ранние сообщения',self.font(13),BLUE,'center')
             c.hit(0,-c.offset,w,36,lambda:self.history(True))
-        if not self.rows:
+        if not self.rows and not self.ads:
             label(c,w//2,h//2,'История пуста' if self.current else 'Выберите чат слева',self.font(14),GRAY,'center')
         for sy,height,num,lines in self.blocks:
             y=sy-c.offset
@@ -1182,6 +1275,9 @@ class Desktop:
                 c.create_line(23,y+17,w//2-pad,y+17,fill='#d5e7ee')
                 label(c,w//2,y+17,lines,self.font(12),GRAY,'center')
                 c.create_line(w//2+pad,y+17,end,y+17,fill='#d5e7ee')
+                continue
+            if isinstance(num,dict):
+                self.paint_ad(c,num,y,w,lines)
                 continue
             m=self.rows[num]
             if num==self.match:rect(c,18,y,end-13,height,'#fffae0')
@@ -1205,6 +1301,7 @@ class Desktop:
                 if m.get('download'):c.hit(72,top,end-72,22,lambda item=m:self.download(item))
             c.create_line(23,y+height-1,end,y+height-1,fill='#c7dce5',dash=(1,3))
         c.bar()
+        if self.banner_height and self.ads:self.root.after_idle(self.mark_read)
 
     def draw_photo(self,m,top):
         c=self.body
@@ -1295,7 +1392,7 @@ class Desktop:
         self.popup([('Найти в истории     Ctrl+F',self.find),('Показать ранее',lambda:self.history(True)) if self.more else
                     ('Обновить     F5',lambda:self.sync(True)),(None,None),
                     ('Фото…',lambda:self.upload(True)),('Файл…',self.upload),
-                    ('Закрыть TeleSkype',self.quit)],self.root.winfo_rootx()+x,self.root.winfo_rooty()+50)
+                    ('Закрыть AeroTalk',self.quit)],self.root.winfo_rootx()+x,self.root.winfo_rooty()+50)
 
     def view_menu(self,x):
         def size():
@@ -1309,7 +1406,7 @@ class Desktop:
                     ('Поиск чатов     Ctrl+K',self.search.focus_set)],self.root.winfo_rootx()+x,self.root.winfo_rooty()+50)
 
     def help(self,x=0):
-        messagebox.showinfo('О программе','TeleSkype Desktop 0.3\n\nНезависимый клиент Telegram. Диалог с ChatGPT написан для демо.\n\nФото открывается щелчком. Колесо меняет масштаб, Esc закрывает просмотр. Правый клик по сообщению открывает меню.\n\nВ демо изображения остаются в памяти окна. В Telegram отправка требует подтверждения для файлов и фото.')
+        messagebox.showinfo('О программе','AeroTalk Desktop 0.4.0\n\nНезависимый клиент Telegram. Диалог с ChatGPT написан для демо.\n\nФото открывается щелчком. Колесо меняет масштаб, Esc закрывает просмотр. Правый клик по сообщению открывает меню.\n\nВ демо изображения остаются в памяти окна. В Telegram отправка требует подтверждения для файлов и фото.')
 
     def context(self,e):
         for y,bottom,m in self.row_hits:
@@ -1318,11 +1415,19 @@ class Desktop:
                     self.root.clipboard_clear()
                     self.root.clipboard_append(m['text'])
                 items=[]
+                if self.writable():items.append(('Ответить',lambda:self.reply(m)))
                 if m['text']:items.append(('Копировать сообщение',copy))
                 if m.get('image'):items.append(('Открыть фото',lambda:self.open_photo(m)))
                 if m.get('download'):items.append(('Сохранить как…',lambda:self.download(m)))
                 if items:self.popup(items,e.x_root,e.y_root)
                 return
+
+    def reply(self,m):
+        if not self.writable():return
+        if m is None:self.replies.pop(self.current,None)
+        else:self.replies[self.current]=m
+        self.draw_bottom()
+        self.entry.focus_set()
 
     def smile(self):
         if not self.writable():return
@@ -1386,24 +1491,148 @@ class Desktop:
         def finish(data):
             if seq!=self.seq:return
             rows=data['messages']
+            previous_offset=self.body.offset
             prev=self.body.total
             if older:self.rows=rows+self.rows
             elif keep and data['more'] and rows:self.rows=[r for r in self.rows if r['id']<rows[0]['id']]+rows
             else:self.rows=rows
-            if not keep or len(self.rows)<=50:self.more=data['more']
+            if not keep or not data["more"] or len(self.rows)<=50:self.more=data['more']
+            if older:self.match=None
             self.render(keep or older)
             if older:
-                self.body.offset=min(self.body.limit,max(0,self.body.total-prev-20))
+                self.body.offset=min(self.body.limit,max(0,previous_offset+self.body.total-prev))
                 self.draw_history()
             else:self.mark_read()
         self.call('history',finish,peer=self.current,before=self.rows[0]['id'] if older and self.rows else 0)
 
+    def fetch_ads(self):
+        key=self.current
+        chat=self.lookup.get(key,{})
+        if self.demo or not (chat.get('readonly') or chat.get('bot')) or key in self.fetching:return
+        def done(ads):
+            self.fetching.discard(key)
+            if key not in self.ad_cache:self.ad_cache[key]=(time.monotonic()+300,ads)
+            if self.current!=key:return
+            self.ads=ads[:1] if chat.get('bot') else ads
+            for ad in self.ads:
+                for attr,bounds in [('photo',(36,36)),('media',(190,90))]:
+                    if ad.get(attr):
+                        with suppress(Exception):ad[attr+'_pic']=tk_image(ad[attr],bounds)
+            self.position_history(self.root.winfo_width(),self.root.winfo_height())
+            self.root.after_idle(self.refresh)
+        def fail(reason):
+            self.fetching.discard(key)
+            if self.current==key:self.status.set(reason)
+        now=time.monotonic()
+        self.ad_cache={k:v for k,v in self.ad_cache.items() if v[0]>now}
+        if key in self.ad_cache:done(self.ad_cache[key][1])
+        else:
+            self.fetching.add(key)
+            self.call('ads',done,fail,peer=key)
+
+    def ad_lines(self,ad,w):
+        return wrap_text(ad['text'],self.font(14),w-122)
+
+    def paint_ad(self,c,ad,y,w,lines,bot=False):
+        x=24 if bot else 72
+        bottom=y+32+20*len(lines)
+        extra=94 if ad.get('media_pic') and not bot else 0
+        rect(c,14,y+2,w-38,bottom-y+extra+26,'#eef9ff')
+        if ad.get('photo_pic'):icon(c,w-68 if bot else 24,y+9,ad['photo_pic'])
+        prefix='Рекомендовано' if ad.get('recommended') else 'Реклама'
+        label(c,x,y+18,clip(prefix+' · '+ad['title'],self.font(13,True),w-116),self.font(13,True),BLUE)
+        for i,line in enumerate(lines):
+            label(c,x,y+32+i*20,line,self.font(14),INK,'nw')
+        c.hit(15,y+2,w-40,bottom-y-2,lambda:self.open_ad(ad))
+        if extra:
+            icon(c,x,bottom,ad['media_pic'])
+            c.hit(x,bottom,190,90,lambda:self.open_ad(ad,True))
+        label(c,x,bottom+extra+13,clip(ad['button'] or 'Открыть',self.font(13,True),w-275),self.font(13,True),BLUE)
+        c.hit(x,bottom+extra,w-275,26,lambda:self.open_ad(ad))
+        label(c,w-40,bottom+extra+13,'О рекламе  ▾',self.font(12),BLUE,'e')
+        c.hit(w-170,bottom+extra,140,26,lambda:self.ad_menu(ad))
+        if y>=0 and bottom<=c.winfo_height() and not bot:
+            self.root.after_idle(lambda:self.view_ad(ad))
+
+    def active(self):
+        focus=self.root.focus_displayof()
+        return bool(focus and focus.winfo_toplevel()==self.root and self.root.winfo_viewable())
+
+    def view_ad(self,ad):
+        token=ad['token']
+        if self.closing or self.demo or token in self.seen or ad not in self.ads or not self.active():return
+        if self.banner_height:
+            if not self.banner.winfo_viewable() or self.banner_height>self.root.winfo_height()-261:return
+        elif not any(n is ad and y>=self.body.offset and
+                     y+32+20*len(lines)<=self.body.offset+self.body.winfo_height()
+                     for y,_,n,lines in self.blocks):return
+        self.seen.add(token)
+        self.call('ad_view',lambda _:None,lambda _:self.seen.discard(token),peer=self.current,token=token)
+
+    def open_ad(self,ad,media=False):
+        url=ad['url']
+        key=self.current
+        if not ad_link(url):
+            self.status.set('Неподдерживаемая рекламная ссылка.')
+            return
+        if not messagebox.askyesno('Реклама','Открыть ссылку?\n\n'+url,parent=self.root):return
+        if key!=self.current or ad not in self.ads:return
+        self.call('ad_click',lambda _:None,peer=key,token=ad['token'],media=media)
+        parts=urlsplit(url)
+        if parts.hostname in ('t.me','telegram.me') and re.fullmatch('/[a-zA-Z0-9_]+',parts.path) and not parts.query:
+            for chat in self.chats:
+                if chat.get('username','').lower()==parts.path[1:].lower():
+                    self.choose(chat['id'])
+                    return
+        try:
+            if webbrowser.open(url):return
+        except Exception:pass
+        self.status.set('Не удалось открыть ссылку.')
+
+    def ad_menu(self,ad):
+        key=self.current
+        def report(option=b''):
+            if self.current!=key or ad not in self.ads:return
+            def result(r):
+                if self.current!=key or ad not in self.ads:return
+                if hasattr(r,'options'):
+                    items=[(r.title,None)]+[(o.text,lambda opt=o.option:report(opt)) for o in r.options]
+                    self.popup(items,*self.root.winfo_pointerxy())
+                    return
+                if type(r).__name__.endswith('AdsHidden'):
+                    self.ad_cache.clear()
+                    self.ads=[]
+                    self.status.set('Реклама скрыта.')
+                else:
+                    self.ads=[a for a in self.ads if a is not ad]
+                    if key in self.ad_cache:self.ad_cache[key]=(self.ad_cache[key][0],self.ads)
+                    self.status.set('Жалоба отправлена.')
+                self.position_history(self.root.winfo_width(),self.root.winfo_height())
+                self.root.after_idle(self.refresh)
+            self.call('ad_report',result,peer=key,token=ad['token'],option=option)
+        items=[('О рекламодателе',lambda:messagebox.showinfo('О рекламодателе',ad['info'] or ad['title']))]
+        if ad['report']:items.append(('Пожаловаться…',report))
+        self.popup(items,*self.root.winfo_pointerxy())
+
     def mark_read(self):
-        chat=self.lookup.get(self.current,{})
-        if not self.demo and self.rows and chat.get('unread') and self.body.offset>=self.body.limit-3 and self.root.focus_displayof():
-            chat['unread']=0
-            self.draw_list()
-            self.call('read',lambda r:None,peer=self.current,msg=self.rows[-1]['id'])
+        if self.demo or self.closing or not self.active():return
+        for ad in self.ads:self.view_ad(ad)
+        key=self.current
+        chat=self.lookup.get(key,{})
+        if not self.rows or not chat.get('unread') or self.body.offset<self.last_post-3:return
+        last=self.rows[-1]['id']
+        token=(key,last)
+        if token in self.reading:return
+        self.reading.add(token)
+        def done(_):
+            self.reading.discard(token)
+            if self.lookup.get(key) is chat and key==self.current and self.rows and self.rows[-1]['id']==last:
+                chat['unread']=0
+                self.draw_list()
+        def fail(reason):
+            self.reading.discard(token)
+            self.status.set(reason)
+        self.call('read',done,fail,peer=key,msg=last)
 
     def enter(self,event):
         if event.state & 1:return
@@ -1420,7 +1649,11 @@ class Desktop:
         if len(text.encode('utf-16-le'))>8192:
             self.status.set('Текст длиннее 4096 символов.')
             return
+        reply=self.replies.get(self.current,{}).get('id')
         def finish(m):
+            if reply is not None:
+                m['reply']=reply
+                self.replies.pop(self.current,None)
             self.sending=False
             self.seq+=1
             if not file:
@@ -1467,7 +1700,7 @@ class Desktop:
             self.sending=False
             self.controls()
             self.status.set(reason)
-        self.call('send',lambda r:finish(r['message']),fail,peer=self.current,text=text,file=file)
+        self.call('send',lambda r:finish(r['message']),fail,peer=self.current,text=text,file=file,reply=reply)
 
     def upload(self,photo=False):
         if not self.writable():return
@@ -1601,5 +1834,11 @@ if __name__=='__main__':
     logging.disable(logging.CRITICAL)
     main=tk.Tk()
     if 'vista' in ttk.Style().theme_names():ttk.Style().theme_use('vista')
-    Desktop(main)
+    app = Desktop(main)
+    if '--smoke-test' in sys.argv:
+        import telethon, qrcode
+        main.update()
+        if not (app.demo and app.thumbs and app.body.targets and Image is not None):
+            sys.exit(1)
+        main.after(200, app.quit)
     main.mainloop()
