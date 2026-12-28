@@ -1,4 +1,23 @@
 """AeroTalk 0.4.0 | Desktop client."""
+import os
+import sys
+
+# Windowed PyInstaller apps may have no console streams.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w')
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, 'w')
+
+SMOKE = __name__ == '__main__' and '--smoke-test' in sys.argv
+if SMOKE:
+    import faulthandler
+    import traceback
+    log = open('aerotalk-smoke.log', 'w', encoding='utf-8', buffering=1)
+    sys.stderr = sys.stdout = log
+    faulthandler.dump_traceback_later(35, exit=True, file=log)
+    print('Loading client')
+
+
 import asyncio
 import base64
 import ctypes
@@ -1830,15 +1849,48 @@ class Desktop:
         wait()
 
 
-if __name__=='__main__':
+def launch():
     logging.disable(logging.CRITICAL)
     main=tk.Tk()
     if 'vista' in ttk.Style().theme_names():ttk.Style().theme_use('vista')
+    errors=[]
+    if SMOKE:
+        print('Tk started')
+        def record(kind,value,tb):
+            errors.append(kind)
+            traceback.print_exception(kind,value,tb)
+        main.report_callback_exception=record
     app = Desktop(main)
-    if '--smoke-test' in sys.argv:
+    if SMOKE:
+        print('Loading Telegram libraries')
         import telethon, qrcode
+        print('Drawing demo')
+        main.update()
+        app.layout()
         main.update()
         if not (app.demo and app.thumbs and app.body.targets and Image is not None):
-            sys.exit(1)
+            raise RuntimeError('Incomplete startup')
+        app.open_photo(app.rows[-1])
+        main.update()
+        if not app.viewers[-1].winfo_exists():
+            raise RuntimeError('Photo viewer failed')
+        app.viewers[-1].destroy()
         main.after(200, app.quit)
     main.mainloop()
+    if SMOKE:
+        if errors:
+            raise RuntimeError('Tk callback failed')
+        faulthandler.cancel_dump_traceback_later()
+        print('AeroTalk smoke test passed')
+
+
+if __name__=='__main__':
+    if SMOKE:
+        try:
+            launch()
+        except BaseException:
+            traceback.print_exc()
+            log.flush()
+            os._exit(1)
+    else:
+        launch()
