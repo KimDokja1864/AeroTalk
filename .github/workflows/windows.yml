@@ -24,30 +24,27 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade "pip<25.1" "setuptools<76" wheel
-          python -m pip install -r requirements.txt pyinstaller==6.11.1
+          python -m pip install -r requirements.txt "pyinstaller>=6.11.1,<7"
       - name: Run offline tests
         run: python -m unittest discover -s tests -v
       - name: Test native window
         run: python tests/window.py
       - name: Package
-        run: python -m PyInstaller --clean --noconfirm --onedir --windowed --name AeroTalk --icon app.png --add-data "sleep.png;." --add-data "theme.json;." --add-data "dusk.png;." --collect-all telethon --collect-all qrcode client.py
+        run: python -m PyInstaller --clean --noconfirm --onedir --console --hide-console hide-early --exclude-module setuptools --exclude-module pkg_resources --name AeroTalk --icon app.png --add-data "sleep.png;." --add-data "theme.json;." --add-data "dusk.png;." --collect-all telethon --collect-all qrcode client.py
       - name: Check packaged app and create download
         run: |
           Copy-Item README.md,README.ru.md,preview.png -Destination dist/AeroTalk
-          Compress-Archive -Path dist/AeroTalk -DestinationPath AeroTalk-Windows-x64.zip
-          Expand-Archive AeroTalk-Windows-x64.zip -DestinationPath check
+          python -c "import shutil; shutil.make_archive('AeroTalk-Windows-x64','zip','dist','AeroTalk')"
+          python -m zipfile -t AeroTalk-Windows-x64.zip
+          python -m zipfile -e AeroTalk-Windows-x64.zip check
+          Get-ChildItem check/AeroTalk/_internal -Directory | Select-Object Name
           $exe = Resolve-Path check/AeroTalk/AeroTalk.exe
-          $proc = Start-Process -FilePath $exe.Path -WorkingDirectory $env:RUNNER_TEMP -ArgumentList '--smoke-test' -PassThru
-          $finished = $proc.WaitForExit(60000)
+          python -c "import os,subprocess,sys; sys.exit(subprocess.run([sys.argv[1],'--smoke-test'],cwd=os.environ['RUNNER_TEMP'],timeout=60).returncode)" $exe.Path
+          $status = $LASTEXITCODE
           $trace = Join-Path $env:RUNNER_TEMP 'aerotalk-smoke.log'
           if (Test-Path $trace) { Get-Content $trace }
-          if (-not $finished) {
-            Write-Host $proc.MainWindowTitle
-            $proc.Kill()
-            throw 'Startup timeout'
-          }
+          if ($status -ne 0) { throw "Packaged app failed with code $status" }
           if (!(Select-String -Quiet -Path $trace -SimpleMatch 'AeroTalk smoke test passed')) { throw 'Incomplete test' }
-          if ($proc.ExitCode -ne 0) { throw 'Packaged app failed' }
           $hash = (Get-FileHash AeroTalk-Windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  AeroTalk-Windows-x64.zip" | Set-Content SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
