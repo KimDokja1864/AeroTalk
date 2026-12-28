@@ -13,7 +13,7 @@ class DemoTests(unittest.TestCase):
 
     def test_topics(self):
         transcript=' '.join(r['text'] for r in client.demo_messages())
-        for s in ['TeleSkype','Workspace Workers','Sleepyhead']:
+        for s in ['AeroTalk','Workspace Workers','Sleepyhead']:
             self.assertIn(s,transcript)
 
     def test_clean_start(self):
@@ -23,3 +23,17 @@ class DemoTests(unittest.TestCase):
 
     def test_asset(self):
         self.assertEqual((client.ROOT/'sleep.png').read_bytes()[:8],b'\x89PNG\r\n\x1a\n')
+
+    def test_profile_upgrade(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)
+            old=base/'TeleSkype'/'login.bin'
+            new=base/'AeroTalk'/'login.bin'
+            self.assertEqual(client.profile_path(base),new)
+            old.parent.mkdir()
+            old.touch()
+            self.assertEqual(client.profile_path(base),old)
+            new.parent.mkdir()
+            new.touch()
+            self.assertEqual(client.profile_path(base),new)
